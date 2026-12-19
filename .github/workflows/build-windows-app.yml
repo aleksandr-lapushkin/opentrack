@@ -1,0 +1,85 @@
+# Builds the latest opentrack for 64-bit Windows, including the NeuralNet webcam
+# tracker, and gives you the result as a zip you can download.
+#
+# Put this file in your fork at: .github/workflows/build-windows-app.yml
+# Then: Actions tab > Build Windows app > Run workflow
+
+name: Build Windows app
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+env:
+  BUILD_TYPE: Release
+  ORT_VERSION: 1.29.1
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+    - name: Get opentrack
+      uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    - name: Get opentrack's dependencies
+      uses: actions/checkout@v7
+      with:
+        repository: opentrack/opentrack-depends
+        submodules: true
+        path: opentrack-depends
+
+    - uses: seanmiddleditch/gha-setup-ninja@master
+
+    - name: Install OpenCV
+      uses: cvpkg/opencv-action@main
+      with:
+        opencv_tag: '4.x'
+        BUILD_LIST: 'core,imgcodecs,imgproc,video,videoio,calib3d,highgui'
+        BUILD_SHARED_LIBS: 'OFF'
+        BUILD_WITH_STATIC_CRT: 'OFF'
+
+    - name: Install Qt
+      uses: jurplel/install-qt-action@v4
+      with:
+        dir: "${{ github.workspace }}/qt"
+        version: '6.10.3'
+        modules: qtserialport qtmultimedia qtimageformats
+        target: 'desktop'
+
+    # The project's own Windows check skips this, so it leaves out the webcam tracker.
+    - name: Get ONNX Runtime
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $name = "onnxruntime-win-x64-$env:ORT_VERSION"
+        Invoke-WebRequest "https://github.com/microsoft/onnxruntime/releases/download/v$env:ORT_VERSION/$name.zip" -OutFile "$env:RUNNER_TEMP/ort.zip"
+        Expand-Archive "$env:RUNNER_TEMP/ort.zip" -DestinationPath "$env:RUNNER_TEMP/ort"
+        $dir = "$env:RUNNER_TEMP/ort/$name" -replace '\\', '/'
+        "ORT_DIR=$dir" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+    - name: Configure
+      run: .\.github\workflows\build-windows.bat cmake -GNinja -S ${{github.workspace}}/ -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DQt6_DIR="${{env.QT_ROOT_DIR}}/lib/cmake/Qt6" -DONNXRuntime_DIR="${{env.ORT_DIR}}"
+
+    - name: Build
+      run: .\.github\workflows\build-windows.bat cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --target install
+
+    - name: Upload the app
+      uses: actions/upload-artifact@v4
+      with:
+        name: opentrack-windows
+        path: ${{github.workspace}}/build/install/
+        if-no-files-found: error
+
+    - name: Check that the webcam tracker and freetrack output are included
+      shell: pwsh
+      run: |
+        $root = "$env:GITHUB_WORKSPACE/build/install"
+        Get-ChildItem $root -Recurse -File | Select-Object -ExpandProperty FullName
+        $need = 'opentrack.exe', 'modules/onnxruntime.dll', 'modules/models/head-pose-0.5-big.onnx', 'modules/freetrackclient64.dll'
+        $missing = @($need | Where-Object { -not (Test-Path "$root/$_") })
+        if (-not (Get-ChildItem "$root/modules" -Filter '*tracker-neuralnet*.dll')) { $missing += 'tracker-neuralnet' }
+        if (-not (Get-ChildItem "$root/modules" -Filter '*proto-ft*.dll')) { $missing += 'proto-ft' }
+        if ($missing) { throw "Missing from the build: $($missing -join ', ')" }
